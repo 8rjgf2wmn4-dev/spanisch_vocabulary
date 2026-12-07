@@ -64,9 +64,11 @@ main{flex:1;display:flex;flex-direction:column;padding:2px 14px 10px;min-height:
 .actions button{border-radius:14px;padding:16px 10px;font-weight:700;font-size:18px;color:#fff;min-height:58px}
 #reveal{grid-column:1/-1;background:var(--act)}
 #bad{background:var(--bad)}#ok{background:var(--ok)}
-.sub{display:flex;justify-content:space-between;align-items:center;color:var(--onm);font-size:14px;padding:8px 4px 0}
-.sub button{color:var(--onm);padding:6px 4px;text-decoration:underline;text-underline-offset:3px}
-.sub button:disabled{opacity:.35;text-decoration:none}
+.sub{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px;color:var(--onm);font-size:14px;padding:10px 0 0}
+.sub span{text-align:center}
+.sub button{color:var(--on);background:var(--btn);border-radius:12px;padding:0 16px;min-height:44px;font-size:16px;font-weight:700}
+.sub button:disabled{opacity:.35}
+.tag{font-weight:700}.tag.ok{color:var(--ok)}.tag.bad{color:var(--bad)}
 dialog{border:0;border-radius:18px;padding:0;width:min(560px,94vw);max-height:88vh;background:var(--card);color:var(--ink);box-shadow:0 20px 60px #0008}
 dialog::backdrop{background:#0009}
 .sheet{padding:18px 18px 22px;display:flex;flex-direction:column;gap:14px;overflow:auto;max-height:88vh}
@@ -109,7 +111,7 @@ th{color:var(--mute);font-weight:400}
     <div class="body" id="cBody"></div>
   </section>
   <div class="actions" id="actions"></div>
-  <div class="sub"><button id="undo" disabled>Rückgängig</button><span id="dirLabel"></span></div>
+  <div class="sub"><button id="back" aria-label="Vorige Karte" disabled>‹ Zurück</button><span id="dirLabel"></span><button id="fwd" aria-label="Nächste Karte">Vor ›</button></div>
 </main>
 
 <dialog id="setDlg"><div class="sheet">
@@ -121,6 +123,9 @@ th{color:var(--mute);font-weight:400}
   <div class="small">„Alle“ eignet sich, um ein Kapitel am Stück durchzugehen.</div>
   <h3>Anzeige</h3>
   <div class="seg" id="setIpa"></div>
+  <h3>Blättern</h3>
+  <div class="seg" id="setSwipe"></div>
+  <div class="small">Wie am Sticky: frühere Karten erscheinen aufgedeckt und lassen sich neu bewerten. „Vor“ an der letzten Karte holt eine neue.</div>
   <h3>Stimme (Spanisch)</h3>
   <select id="setVoice"></select>
   <div class="seg" id="setRate"></div>
@@ -144,7 +149,7 @@ th{color:var(--mute);font-weight:400}
 <dialog id="statDlg"><div class="sheet">
   <h2>Lernstand <button class="icon x" data-close aria-label="Schließen">✕</button></h2>
   <div id="statBody"></div>
-  <div class="small">Box 1 wird täglich abgefragt, Box 2 nach 1 Tag, Box 3 nach 3, Box 4 nach 7 und Box 5 nach 16 Tagen. Ein Fehler schickt die Karte zurück in Box 1. Gleiche Karten in mehreren Büchern teilen sich den Lernstand.</div>
+  <div class="small">Box 1 wird täglich abgefragt, Box 2 nach 1 Tag, Box 3 nach 3, Box 4 nach 7 und Box 5 nach 16 Tagen. Ein Fehler schickt die Karte zurück in Box 1. Über „‹ Zurück“ kannst du eine Bewertung korrigieren. Gleiche Karten in mehreren Büchern teilen sich den Lernstand.</div>
 </div></dialog>
 <div id="toast"></div>
 
@@ -153,7 +158,7 @@ th{color:var(--mute);font-weight:400}
 {
 'use strict';
 const $ = id => document.getElementById(id);
-const VERSION = '1.0';
+const VERSION = '1.1';
 const NS = 'es-trainer:';
 const st = {
   get(k, d) { try { const v = localStorage.getItem(NS + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -163,11 +168,13 @@ const D = JSON.parse($('data').textContent);
 const BOOKS = D.b;                       // {n: Name, ch: [Kapitel]}
 const CARDS = D.c.map((c, i) => ({ i: c[5], n: i, b: c[0], ch: c[1], es: c[2], de: c[3], ipa: c[4] }));
 const INTERVAL = [0, 0, 1, 3, 7, 16];
-const DEFAULTS = { dir: 'es', newPerDay: 20, ipa: true, voice: '', rate: 0.9, auto: true, book: 0, chap: -1 };
+const DEFAULTS = { dir: 'es', newPerDay: 20, ipa: true, voice: '', rate: 0.9, auto: true, book: 0, chap: -1, swipeLeftBack: true };
 let S = Object.assign({}, DEFAULTS, st.get('settings', {}));
 let P = st.get('progress', {});
 let T = st.get('today', null);
-let cur = null, revealed = false, recent = [], undoStack = [];
+let cur = null, curDir = 'es', revealed = false;
+let hist = [], hpos = -1;            // Verlauf wie am Sticky: {c, d, before, rated}
+const recentIds = () => hist.slice(-4).map(e => e.c.i);
 
 const today = () => { const d = new Date(); return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5); };
 function dayCheck() { if (!T || T.d !== today()) { T = { d: today(), ok: 0, bad: 0, nw: 0, bonus: 0 }; st.set('today', T); } }
@@ -187,11 +194,11 @@ function counts() {
   return { due, fresh, tot };
 }
 function pick() {
-  const td = today(); let best = null, bestScore = Infinity, firstFresh = null, anyDue = null;
+  const td = today(), recent = recentIds(); let best = null, bestScore = Infinity, firstFresh = null, anyDue = null;
   for (const c of CARDS) {
     if (!inSel(c)) continue;
     const p = stateOf(c);
-    if (!p) { if (!firstFresh) firstFresh = c; continue; }
+    if (!p) { if (!firstFresh && !recent.includes(c.i)) firstFresh = c; continue; }
     if (p.d > td) continue;
     anyDue = anyDue || c;
     if (recent.includes(c.i)) continue;
@@ -213,23 +220,35 @@ function renderStatus() {
 const boxesHtml = b => [1, 2, 3, 4, 5].map(i => `<i class="${i <= b ? 'on' : ''}"></i>`).join('');
 const where = c => `${BOOKS[c.b].n} · ${BOOKS[c.b].ch[c.ch] || ''}`;
 
-function show(forced) {
-  dayCheck(); revealed = false;
-  cur = forced || pick();
-  renderStatus();
-  if (!cur) return showDone();
-  const d = dirFor(cur), p = P[keyOf(cur, d)];
-  $('cLabel').textContent = where(cur) + (p ? '' : ' · neu');
+function next() {
+  dayCheck();
+  const c = pick();
+  if (!c) { cur = null; renderStatus(); updateNav(); return showDone(); }
+  hist.push({ c, d: dirFor(c), before: undefined, rated: null });
+  if (hist.length > 60) hist.shift();
+  hpos = hist.length - 1;
+  render(false);
+  if (curDir === 'es' && S.auto) speak(cur.es);
+}
+function render(rev) {
+  dayCheck();
+  const e = hist[hpos]; cur = e.c; curDir = e.d; revealed = rev;
+  renderStatus(); updateNav();
+  const d = e.d, p = P[keyOf(cur, d)];
+  const tag = e.rated === null ? (p ? '' : ' · neu') : '';
+  $('cLabel').innerHTML = esc(where(cur) + tag) + (e.rated === null ? '' : e.rated ? ' · <span class="tag ok">✓ gewusst</span>' : ' · <span class="tag bad">✗ nochmal</span>');
   $('cBoxes').innerHTML = boxesHtml(p ? p.b : 0);
   const ipa = S.ipa && cur.ipa ? `<div class="ipa">[${esc(cur.ipa)}]</div>` : '';
   const es = `<div class="row"><div><div class="${d === 'es' ? 'front' : 'back'}" lang="es">${esc(cur.es)}</div>${ipa}</div><button class="say" data-say aria-label="Vorlesen">🔊</button></div>`;
   const de = `<div class="${d === 'de' ? 'front' : 'back'}">${esc(cur.de)}</div>`;
   $('cBody').innerHTML = (d === 'es' ? es : de) +
-    `<div class="answer" id="ans" hidden>${d === 'es' ? de : es}</div>` +
-    `<div class="hint" id="hint">${d === 'es' ? 'Was heißt das auf Deutsch?' : '¿Cómo se dice en español?'} Tippe auf die Karte.</div>`;
-  $('actions').innerHTML = `<button id="reveal">Aufdecken</button>`;
-  $('reveal').onclick = reveal;
-  if (d === 'es' && S.auto) speak(cur.es);
+    `<div class="answer" id="ans"${rev ? '' : ' hidden'}>${d === 'es' ? de : es}</div>` +
+    (rev ? '' : `<div class="hint" id="hint">${d === 'es' ? 'Was heißt das auf Deutsch?' : '¿Cómo se dice en español?'} Tippe auf die Karte.</div>`);
+  if (rev) rateButtons(); else { $('actions').innerHTML = `<button id="reveal">Aufdecken</button>`; $('reveal').onclick = reveal; }
+}
+function rateButtons() {
+  $('actions').innerHTML = `<button id="bad">Nochmal</button><button id="ok">Gewusst</button>`;
+  $('bad').onclick = () => rate(false); $('ok').onclick = () => rate(true);
 }
 function showDone() {
   $('cBoxes').innerHTML = '';
@@ -237,37 +256,34 @@ function showDone() {
   const k = counts();
   $('cBody').innerHTML = `<div class="done"><h2>¡Muy bien! 🎉</h2><div>${T.ok + T.bad ? `Für heute ist in dieser Auswahl nichts mehr fällig. Du hast heute ${T.ok + T.bad} Karten geübt.` : 'In dieser Auswahl ist gerade nichts fällig.'}</div><div class="small">${k.fresh ? `${fmt(k.fresh)} Karten hier sind noch neu.` : 'Alle Karten dieser Auswahl sind schon im Kasten.'}</div></div>`;
   $('actions').innerHTML = k.fresh ? `<button id="reveal">10 neue Karten zusätzlich</button>` : '';
-  if (k.fresh) $('reveal').onclick = () => { T.bonus = (T.bonus || 0) + 10; st.set('today', T); show(); };
+  if (k.fresh) $('reveal').onclick = () => { T.bonus = (T.bonus || 0) + 10; st.set('today', T); next(); };
 }
 function reveal() {
   if (!cur || revealed) return;
-  revealed = true; $('ans').hidden = false; $('hint').remove();
-  $('actions').innerHTML = `<button id="bad">Nochmal</button><button id="ok">Gewusst</button>`;
-  $('bad').onclick = () => rate(false); $('ok').onclick = () => rate(true);
-  if (dirFor(cur) === 'de' && S.auto) speak(cur.es);
+  revealed = true; $('ans').hidden = false; const h = $('hint'); if (h) h.remove();
+  rateButtons();
+  if (curDir === 'de' && S.auto) speak(cur.es);
 }
 function rate(ok) {
-  if (!cur || !revealed) return;
-  const d = dirFor(cur), k = keyOf(cur, d), before = P[k] ? Object.assign({}, P[k]) : null;
-  undoStack.push({ k, before, T: Object.assign({}, T), c: cur }); if (undoStack.length > 30) undoStack.shift();
-  if (!before) T.nw++;
-  const b = ok ? Math.min(5, (before ? before.b : 1) + 1) : 1;
-  P[k] = { b, d: today() + (ok ? (before && before.b === 5 ? 30 : INTERVAL[b]) : 0) };
-  ok ? T.ok++ : T.bad++;
+  if (!cur || !revealed || hpos < 0) return;
+  dayCheck();
+  const e = hist[hpos], k = keyOf(e.c, e.d);
+  if (e.rated === null) { e.before = P[k] ? Object.assign({}, P[k]) : null; if (!e.before) T.nw++; }
+  else if (e.rated) T.ok = Math.max(0, T.ok - 1); else T.bad = Math.max(0, T.bad - 1);   // Neubewertung ersetzt die alte
+  const b = ok ? Math.min(5, (e.before ? e.before.b : 1) + 1) : 1;
+  P[k] = { b, d: today() + (ok ? (e.before && e.before.b === 5 ? 30 : INTERVAL[b]) : 0) };
+  e.rated = ok; ok ? T.ok++ : T.bad++;
   st.set('progress', P); st.set('today', T);
-  recent.push(cur.i); if (recent.length > 4) recent.shift();
-  $('undo').disabled = false;
   askPersist();
-  show();
+  goFwd();
 }
-function undo() {
-  const u = undoStack.pop(); if (!u) return;
-  if (u.before) P[u.k] = u.before; else delete P[u.k];
-  T = u.T; st.set('progress', P); st.set('today', T);
-  recent = recent.filter(x => x !== u.c.i);
-  $('undo').disabled = !undoStack.length;
-  show(u.c);
+function goBack() { if (hpos <= 0) return; hpos--; render(true); }
+function goFwd() {
+  if (hpos < hist.length - 1) { hpos++; const e = hist[hpos]; render(hpos < hist.length - 1 || e.rated !== null); if (!revealed && curDir === 'es' && S.auto) speak(cur.es); }
+  else next();
 }
+function updateNav() { $('back').disabled = hpos <= 0; }
+function rerender() { if (cur && hpos >= 0) render(revealed); else next(); }
 
 /* ---------- Sprachausgabe ---------- */
 const synth = window.speechSynthesis;
@@ -313,9 +329,10 @@ function seg(el, opts, key, after) {
   };
 }
 function buildSettings() {
-  seg($('setDir'), [['es', 'Spanisch → Deutsch'], ['de', 'Deutsch → Spanisch'], ['mix', 'Gemischt']], 'dir', () => { recent = []; show(); });
-  seg($('setNew'), [[10, '10'], [20, '20'], [30, '30'], [50, '50'], [100, '100'], [9999, 'Alle']], 'newPerDay', () => show());
-  seg($('setIpa'), [[true, 'Lautschrift zeigen'], [false, 'Ohne Lautschrift']], 'ipa', () => show(cur || undefined));
+  seg($('setDir'), [['es', 'Spanisch → Deutsch'], ['de', 'Deutsch → Spanisch'], ['mix', 'Gemischt']], 'dir', () => next());
+  seg($('setNew'), [[10, '10'], [20, '20'], [30, '30'], [50, '50'], [100, '100'], [9999, 'Alle']], 'newPerDay', () => { if (!cur) next(); else renderStatus(); });
+  seg($('setIpa'), [[true, 'Lautschrift zeigen'], [false, 'Ohne Lautschrift']], 'ipa', rerender);
+  seg($('setSwipe'), [[true, 'Nach links wischen = zurück'], [false, 'Nach rechts wischen = zurück']], 'swipeLeftBack');
   seg($('setRate'), [[0.7, 'Langsam'], [0.9, 'Normal'], [1.05, 'Schnell']], 'rate');
   seg($('setAuto'), [[true, 'Automatisch vorlesen'], [false, 'Nur auf Tippen']], 'auto');
   $('setVoice').onchange = e => { S.voice = e.target.value; saveSettings(); speak('¡Me alegro de verte!'); };
@@ -359,7 +376,7 @@ function load(text) {
       Object.assign(np, Object.fromEntries(Object.entries(P).filter(([k]) => !(k in np))));
     } else throw 0;
     P = np; st.set('progress', P); saveSettings(); buildSettings(); fillPick();
-    toast(`Lernstand geladen: ${fmt(Object.keys(P).length)} Einträge.`); undoStack = []; $('undo').disabled = true; recent = []; show(); updateInfo();
+    toast(`Lernstand geladen: ${fmt(Object.keys(P).length)} Einträge.`); hist = []; hpos = -1; next(); updateInfo();
   } catch (e) { toast('Das ist kein gültiger Lernstand dieser App.'); }
 }
 $('exp').onclick = async () => {
@@ -381,8 +398,8 @@ $('paste').onclick = () => {
 let armed = 0;
 $('reset').onclick = () => {
   if (Date.now() - armed > 4000) { armed = Date.now(); $('reset').textContent = 'Wirklich alles löschen? Nochmal tippen'; setTimeout(() => { $('reset').textContent = 'Lernstand zurücksetzen'; }, 4000); return; }
-  P = {}; T = null; dayCheck(); st.set('progress', P); undoStack = []; $('undo').disabled = true;
-  $('reset').textContent = 'Lernstand zurücksetzen'; toast('Lernstand gelöscht.'); show(); updateInfo();
+  P = {}; T = null; dayCheck(); st.set('progress', P); hist = []; hpos = -1;
+  $('reset').textContent = 'Lernstand zurücksetzen'; toast('Lernstand gelöscht.'); next(); updateInfo();
 };
 
 /* ---------- Buch, Kapitel, Bedienung ---------- */
@@ -397,29 +414,42 @@ function fillPick() {
   $('chap').disabled = S.book < 0;
   $('chap').value = String(S.chap);
 }
-$('book').onchange = e => { S.book = Number(e.target.value); S.chap = -1; saveSettings(); fillPick(); recent = []; show(); };
-$('chap').onchange = e => { S.chap = Number(e.target.value); saveSettings(); recent = []; show(); };
+$('book').onchange = e => { S.book = Number(e.target.value); S.chap = -1; saveSettings(); fillPick(); next(); };
+$('chap').onchange = e => { S.chap = Number(e.target.value); saveSettings(); next(); };
 $('setBtn').onclick = () => { loadVoices(); updateInfo(); $('setDlg').showModal(); };
 $('statsBtn').onclick = () => { renderStats(); $('statDlg').showModal(); };
 document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
 document.querySelectorAll('dialog').forEach(d => d.addEventListener('click', e => { if (e.target === d) d.close(); }));
-$('undo').onclick = undo;
+$('back').onclick = goBack; $('fwd').onclick = goFwd;
+// Wischen auf der Karte wie am Sticky
+let tx = null, ty = 0;
+$('card').addEventListener('touchstart', e => { const t = e.changedTouches[0]; tx = t.clientX; ty = t.clientY; }, { passive: true });
+$('card').addEventListener('touchend', e => {
+  if (tx === null) return; const t = e.changedTouches[0], dx = t.clientX - tx, dy = t.clientY - ty; tx = null;
+  if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+  swiped = Date.now();
+  ((dx < 0) === S.swipeLeftBack) ? goBack() : goFwd();
+}, { passive: true });
+let swiped = 0;
 $('card').addEventListener('click', e => {
   if (e.target.closest('[data-say]')) { e.stopPropagation(); if (cur) speak(cur.es); return; }
+  if (Date.now() - swiped < 400) return;
   if (cur && !revealed) reveal();
 });
 document.addEventListener('keydown', e => {
   if (document.querySelector('dialog[open]') || e.target.matches('textarea,select,input')) return;
   if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (!revealed) reveal(); }
-  else if (revealed && (e.key === '1' || e.key === 'ArrowLeft')) rate(false);
-  else if (revealed && (e.key === '2' || e.key === 'ArrowRight')) rate(true);
+  else if (revealed && e.key === '1') rate(false);
+  else if (revealed && e.key === '2') rate(true);
+  else if (e.key === 'ArrowLeft') goBack();
+  else if (e.key === 'ArrowRight') goFwd();
   else if (e.key === 'v' && cur) speak(cur.es);
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && T && T.d !== today()) show(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && T && T.d !== today()) next(); });
 
 if ('serviceWorker' in navigator && location.protocol === 'https:' && window.top === window.self) navigator.serviceWorker.register('sw.js').catch(() => {});
 
-dayCheck(); fillPick(); buildSettings(); show();
+dayCheck(); fillPick(); buildSettings(); next();
 }
 </script>
 </body>
